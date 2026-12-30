@@ -52,6 +52,7 @@ if TYPE_CHECKING:
     NO_COLOR: bool = False
     FORCE_COLOR: bool = False
     VLLM_LOG_STATS_INTERVAL: float = 10.0
+    VLLM_OTEL_OUTPROC_EXPORTER: bool = False
     VLLM_TRACE_FUNCTION: int = 0
     VLLM_USE_FLASHINFER_SAMPLER: bool = True
     VLLM_PP_LAYER_PARTITION: str | None = None
@@ -938,6 +939,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
         val
         if (val := float(os.getenv("VLLM_LOG_STATS_INTERVAL", "10."))) > 0.0
         else 10.0
+    ),
+    # Offload OpenTelemetry manual span creation and OTLP batch export to a
+    # dedicated child process over a non-blocking Unix datagram socket to avoid
+    # Python GIL contention on the API server event loop at high RPS.
+    "VLLM_OTEL_OUTPROC_EXPORTER": lambda: bool(
+        int(os.getenv("VLLM_OTEL_OUTPROC_EXPORTER", "0"))
     ),
     # Trace function calls
     # If set to 1, vllm will trace function calls

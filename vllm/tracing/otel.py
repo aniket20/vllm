@@ -4,13 +4,21 @@
 import atexit
 import functools
 import inspect
+import multiprocessing
 import os
+import socket
+import tempfile
+import time
 import traceback
 from collections.abc import Mapping
 from contextlib import contextmanager
 from typing import Any
 
+import vllm.envs as envs
+from vllm.logger import init_logger
 from vllm.tracing.utils import TRACE_HEADERS, LoadingSpanAttributes
+
+logger = init_logger(__name__)
 
 try:
     from opentelemetry import trace
@@ -85,6 +93,10 @@ def init_otel_tracer(
     atexit.register(trace_provider.shutdown)
 
     tracer = trace_provider.get_tracer(instrumenting_module_name)
+    if envs.VLLM_OTEL_OUTPROC_EXPORTER:
+        _start_outproc_exporter(
+            instrumenting_module_name, otlp_traces_endpoint, resource_attrs
+        )
     return tracer
 
 
@@ -186,6 +198,17 @@ def manual_instrument_otel(
     if not _IS_OTEL_AVAILABLE:
         return
 
+    if _outproc_state["sock"] is not None:
+        _send_outproc_span(
+            span_name=span_name,
+            start_time=start_time,
+            end_time=end_time,
+            attributes=attributes,
+            context=context,
+            kind=kind,
+        )
+        return
+
     tracer = trace.get_tracer(__name__)
     # Use provided context, or fall back to smart context detection
     ctx = context if context is not None else _get_smart_context()
@@ -255,3 +278,234 @@ def propagate_trace_to_env():
                 os.environ.pop(key, None)
             else:
                 os.environ[key] = original_value
+
+
+_OUTPROC_SHUTDOWN_SENTINEL = b"__VLLM_OTEL_SHUTDOWN__"
+_OUTPROC_SOCK_BUF_BYTES = 4 * 1024 * 1024
+_outproc_state: dict[str, Any] = {
+    "sock": None,
+    "sock_path": None,
+    "proc": None,
+    "encoder": None,
+    "dropped": 0,
+}
+
+
+def _outproc_otel_worker_main(
+    sock_path: str,
+    instrumenting_module_name: str,
+    otlp_traces_endpoint: str,
+    resource_attrs: dict[str, str],
+) -> None:
+    """Child process running the standard OpenTelemetry SDK + OTLP exporter."""
+    import msgspec
+    from opentelemetry.trace import (
+        NonRecordingSpan,
+        SpanContext,
+        TraceFlags,
+        set_span_in_context,
+    )
+
+    resource = Resource.create(resource_attrs)
+    provider = TracerProvider(resource=resource)
+    span_exporter = get_span_exporter(otlp_traces_endpoint)
+    provider.add_span_processor(BatchSpanProcessor(span_exporter))
+    tracer = provider.get_tracer(instrumenting_module_name)
+    decoder = msgspec.msgpack.Decoder()
+    kind_map = {k.value: k for k in SpanKind}
+
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, _OUTPROC_SOCK_BUF_BYTES)
+    except OSError:
+        pass
+    if os.path.exists(sock_path):
+        os.unlink(sock_path)
+    sock.bind(sock_path)
+    sock.settimeout(1.0)
+
+    try:
+        while True:
+            try:
+                data = sock.recv(65536)
+            except TimeoutError:
+                continue
+            except OSError:
+                break
+            if not data or data == _OUTPROC_SHUTDOWN_SENTINEL:
+                break
+            try:
+                (
+                    span_name,
+                    start_time,
+                    end_time,
+                    attributes,
+                    parent_tuple,
+                    kind_val,
+                ) = decoder.decode(data)
+            except Exception:
+                continue
+
+            ctx = None
+            if parent_tuple is not None:
+                trace_id_bytes, span_id, trace_flags = parent_tuple
+                parent_sc = SpanContext(
+                    trace_id=int.from_bytes(trace_id_bytes, "big"),
+                    span_id=span_id,
+                    is_remote=True,
+                    trace_flags=TraceFlags(trace_flags),
+                )
+                ctx = set_span_in_context(NonRecordingSpan(parent_sc))
+
+            span_kind = kind_map.get(kind_val, SpanKind.INTERNAL)
+            span = tracer.start_span(
+                name=span_name,
+                context=ctx,
+                kind=span_kind,
+                attributes=attributes,
+                start_time=start_time,
+            )
+            span.end(end_time=end_time)
+    finally:
+        try:
+            provider.shutdown()
+        except Exception:
+            pass
+        try:
+            sock.close()
+        except Exception:
+            pass
+        try:
+            if os.path.exists(sock_path):
+                os.unlink(sock_path)
+        except OSError:
+            pass
+
+
+def _shutdown_outproc_exporter() -> None:
+    """Flush and stop the out-of-process OTel exporter worker if running."""
+    sock = _outproc_state["sock"]
+    proc = _outproc_state["proc"]
+    sock_path = _outproc_state["sock_path"]
+    _outproc_state["sock"] = None
+    _outproc_state["proc"] = None
+    _outproc_state["sock_path"] = None
+
+    if sock is not None:
+        try:
+            sock.send(_OUTPROC_SHUTDOWN_SENTINEL)
+        except OSError:
+            pass
+        try:
+            sock.close()
+        except OSError:
+            pass
+    if proc is not None and proc.is_alive():
+        proc.join(timeout=5.0)
+        if proc.is_alive():
+            proc.terminate()
+    if sock_path and os.path.exists(sock_path):
+        try:
+            os.unlink(sock_path)
+        except OSError:
+            pass
+
+
+def _start_outproc_exporter(
+    instrumenting_module_name: str,
+    otlp_traces_endpoint: str,
+    resource_attrs: dict[str, str],
+) -> None:
+    """Spawn a dedicated child process for OTel span creation and OTLP export."""
+    if not hasattr(socket, "AF_UNIX"):
+        logger.warning(
+            "VLLM_OTEL_OUTPROC_EXPORTER requires AF_UNIX sockets; "
+            "falling back to in-process OTel export."
+        )
+        return
+
+    import msgspec
+
+    _shutdown_outproc_exporter()
+
+    sock_path = os.path.join(
+        tempfile.gettempdir(),
+        f"vllm_otel_outproc_{os.getpid()}_{time.monotonic_ns()}.sock",
+    )
+    mp_ctx = multiprocessing.get_context("spawn")
+    proc = mp_ctx.Process(
+        target=_outproc_otel_worker_main,
+        args=(
+            sock_path,
+            instrumenting_module_name,
+            otlp_traces_endpoint,
+            resource_attrs,
+        ),
+        daemon=True,
+        name="vllm-otel-exporter",
+    )
+    proc.start()
+
+    deadline = time.monotonic() + 15.0
+    while time.monotonic() < deadline:
+        if os.path.exists(sock_path):
+            break
+        if not proc.is_alive():
+            break
+        time.sleep(0.05)
+
+    if not os.path.exists(sock_path):
+        logger.warning(
+            "Out-of-process OTel exporter failed to bind socket; "
+            "falling back to in-process OTel export."
+        )
+        if proc.is_alive():
+            proc.terminate()
+        return
+
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, _OUTPROC_SOCK_BUF_BYTES)
+    except OSError:
+        pass
+    sock.connect(sock_path)
+    sock.setblocking(False)
+
+    _outproc_state["sock"] = sock
+    _outproc_state["sock_path"] = sock_path
+    _outproc_state["proc"] = proc
+    _outproc_state["encoder"] = msgspec.msgpack.Encoder()
+    _outproc_state["dropped"] = 0
+    atexit.register(_shutdown_outproc_exporter)
+
+
+def _send_outproc_span(
+    span_name: str,
+    start_time: int,
+    end_time: int | None,
+    attributes: dict[str, Any] | None,
+    context: Context | None,
+    kind: Any,
+) -> None:
+    sock = _outproc_state["sock"]
+    encoder = _outproc_state["encoder"]
+    if sock is None or encoder is None:
+        return
+    end_ns = end_time if end_time is not None else time.time_ns()
+    parent_tuple = None
+    if context is not None:
+        sc = trace.get_current_span(context).get_span_context()
+        if sc.is_valid:
+            parent_tuple = (
+                sc.trace_id.to_bytes(16, "big"),
+                sc.span_id,
+                int(sc.trace_flags),
+            )
+    kind_val = kind.value if kind is not None else 0
+    payload = encoder.encode(
+        (span_name, start_time, end_ns, attributes, parent_tuple, kind_val)
+    )
+    try:
+        sock.send(payload)
+    except OSError:
+        _outproc_state["dropped"] += 1

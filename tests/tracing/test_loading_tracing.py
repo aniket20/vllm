@@ -85,3 +85,45 @@ class TestInterProcessPropagation:
 
         assert span["trace_id"] == fake_trace_id
         assert span["parent_span_id"] == fake_parent_id
+
+
+class TestOutprocOtelExporter:
+    """Verify opt-in out-of-process OTel export via VLLM_OTEL_OUTPROC_EXPORTER."""
+
+    def test_outproc_manual_span_preserves_context_and_attributes(
+        self, monkeypatch, trace_service: FakeTraceService
+    ):
+        import time
+
+        from vllm.tracing import SpanKind, extract_trace_context, instrument_manual
+        from vllm.tracing.otel import _shutdown_outproc_exporter
+
+        monkeypatch.setenv(OTEL_EXPORTER_OTLP_TRACES_INSECURE, "true")
+        monkeypatch.setenv("VLLM_OTEL_OUTPROC_EXPORTER", "1")
+        monkeypatch.setenv("OTEL_BSP_SCHEDULE_DELAY", "100")
+
+        fake_trace_id = "4bf92f3577b34da6a3ce929d0e0e4736"
+        fake_parent_id = "00f067aa0ba902b7"
+        ctx = extract_trace_context(
+            {"traceparent": f"00-{fake_trace_id}-{fake_parent_id}-01"}
+        )
+
+        try:
+            init_tracer("test.outproc", FAKE_TRACE_SERVER_ADDRESS)
+            start_ns = time.time_ns()
+            instrument_manual(
+                span_name="llm_request",
+                start_time=start_ns,
+                end_time=start_ns + 2_000_000,
+                attributes={"gen_ai.request.id": "outproc-req-1"},
+                context=ctx,
+                kind=SpanKind.SERVER,
+            )
+            assert trace_service.wait_for_spans(count=1, timeout=10.0)
+            span = trace_service.get_all_spans()[0]
+            assert span["name"] == "llm_request"
+            assert span["trace_id"] == fake_trace_id
+            assert span["parent_span_id"] == fake_parent_id
+            assert span["attributes"]["gen_ai.request.id"] == "outproc-req-1"
+        finally:
+            _shutdown_outproc_exporter()
