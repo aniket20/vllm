@@ -503,3 +503,51 @@ def test_engine_core_watermarking_overrides_frontend_flag(frontend, reported):
         lora_name=None,
     )
     assert req_stats.is_watermarked == (frontend if reported is None else reported)
+
+
+def test_prometheus_record_skips_zero_counter_increments():
+    """Verify PrometheusStatLogger.record skips Counter.inc(0) on decode steps."""
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    from vllm.v1.metrics.loggers import PrometheusStatLogger
+
+    logger_obj = object.__new__(PrometheusStatLogger)
+    logger_obj.compute_nans_in_logits = False
+    logger_obj.vllm_config = SimpleNamespace(watermark_config=None)
+    logger_obj.counter_prompt_tokens = {0: MagicMock()}
+    logger_obj.counter_prompt_tokens_by_source = {
+        s: {0: MagicMock()} for s in PromptTokenStats.ALL_SOURCES
+    }
+    logger_obj.counter_prompt_tokens_cached = {0: MagicMock()}
+    logger_obj.counter_generation_tokens = {0: MagicMock()}
+    logger_obj.histogram_iteration_tokens = {0: MagicMock()}
+    logger_obj.histogram_max_num_generation_tokens_request = {0: MagicMock()}
+    logger_obj.histogram_n_request = {0: MagicMock()}
+    logger_obj.histogram_time_to_first_token = {0: MagicMock()}
+    logger_obj.histogram_inter_token_latency = {0: MagicMock()}
+
+    # Decode-only step: 0 prompt tokens, 4 generation tokens.
+    decode_stats = IterationStats(compute_nans_in_logits=False)
+    decode_stats.num_generation_tokens = 4
+    logger_obj.record(scheduler_stats=None, iteration_stats=decode_stats, engine_idx=0)
+
+    logger_obj.counter_prompt_tokens[0].inc.assert_not_called()
+    for s in PromptTokenStats.ALL_SOURCES:
+        logger_obj.counter_prompt_tokens_by_source[s][0].inc.assert_not_called()
+    logger_obj.counter_prompt_tokens_cached[0].inc.assert_not_called()
+    logger_obj.counter_generation_tokens[0].inc.assert_called_once_with(4)
+    logger_obj.histogram_iteration_tokens[0].observe.assert_called_once_with(4)
+
+    # Prefill step with partial local cache hit increments only non-zero sources.
+    prefill_stats = IterationStats(compute_nans_in_logits=False)
+    pf = PrefillStats()
+    pf.set(num_prompt_tokens=100, num_local_cached_tokens=30, num_external_cached_tokens=0)
+    prefill_stats.prompt_token_stats.update_from_output(pf)
+    logger_obj.record(scheduler_stats=None, iteration_stats=prefill_stats, engine_idx=0)
+
+    logger_obj.counter_prompt_tokens[0].inc.assert_called_once_with(100)
+    logger_obj.counter_prompt_tokens_by_source["local_compute"][0].inc.assert_called_once_with(70)
+    logger_obj.counter_prompt_tokens_by_source["local_cache_hit"][0].inc.assert_called_once_with(30)
+    logger_obj.counter_prompt_tokens_by_source["external_kv_transfer"][0].inc.assert_not_called()
+    logger_obj.counter_prompt_tokens_cached[0].inc.assert_called_once_with(30)

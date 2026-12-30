@@ -1295,90 +1295,93 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
 
         if iteration_stats is None:
             return
-        if self.compute_nans_in_logits:
+        if self.compute_nans_in_logits and iteration_stats.num_corrupted_reqs:
             self.counter_corrupted_requests[engine_idx].inc(
                 iteration_stats.num_corrupted_reqs
             )
         if self.vllm_config.watermark_config is not None:
             counter_watermark = self.counter_watermark_requests
-            counter_watermark["watermarked"][engine_idx].inc(
-                iteration_stats.num_watermarked_reqs
-            )
-            counter_watermark["skipped"][engine_idx].inc(
-                iteration_stats.num_watermark_skipped_reqs
-            )
-            counter_watermark["not_watermarked"][engine_idx].inc(
-                iteration_stats.num_not_watermarked_reqs
-            )
-        self.counter_prompt_tokens[engine_idx].inc(iteration_stats.num_prompt_tokens)
-        # Labeled prompt token counters by source
-        pts = iteration_stats.prompt_token_stats
-        for source in PromptTokenStats.ALL_SOURCES:
-            self.counter_prompt_tokens_by_source[source][engine_idx].inc(
-                pts.get_by_source(source)
-            )
-        self.counter_prompt_tokens_cached[engine_idx].inc(pts.cached_tokens)
-        self.counter_generation_tokens[engine_idx].inc(
-            iteration_stats.num_generation_tokens
-        )
-        self.histogram_iteration_tokens[engine_idx].observe(
-            iteration_stats.prompt_token_stats.computed
-            + iteration_stats.num_generation_tokens
-        )
-
-        for max_gen_tokens in iteration_stats.max_num_generation_tokens_iter:
-            self.histogram_max_num_generation_tokens_request[engine_idx].observe(
-                max_gen_tokens
-            )
-        for n_param in iteration_stats.n_params_iter:
-            self.histogram_n_request[engine_idx].observe(n_param)
-        for ttft in iteration_stats.time_to_first_tokens_iter:
-            self.histogram_time_to_first_token[engine_idx].observe(ttft)
-        for itl in iteration_stats.inter_token_latencies_iter:
-            self.histogram_inter_token_latency[engine_idx].observe(itl)
-
-        for finished_request in iteration_stats.finished_requests:
-            self.counter_request_success[finished_request.finish_reason][
-                engine_idx
-            ].inc()
-            self.histogram_e2e_time_request[engine_idx].observe(
-                finished_request.e2e_latency
-            )
-            self.histogram_queue_time_request[engine_idx].observe(
-                finished_request.queued_time
-            )
-            self.histogram_prefill_time_request[engine_idx].observe(
-                finished_request.prefill_time
-            )
-            self.histogram_inference_time_request[engine_idx].observe(
-                finished_request.inference_time
-            )
-            self.histogram_decode_time_request[engine_idx].observe(
-                finished_request.decode_time
-            )
-            self.histogram_request_num_preemptions[engine_idx].observe(
-                finished_request.num_preemptions
-            )
-            # Calculate prefill KV compute (excludes cached tokens)
-            prefill_kv_computed = finished_request.num_prompt_tokens - max(
-                finished_request.num_cached_tokens, 0
-            )
-            self.histogram_prefill_kv_computed_request[engine_idx].observe(
-                prefill_kv_computed
-            )
-            self.histogram_num_prompt_tokens_request[engine_idx].observe(
-                finished_request.num_prompt_tokens
-            )
-            self.histogram_num_generation_tokens_request[engine_idx].observe(
-                finished_request.num_generation_tokens
-            )
-            self.histogram_request_time_per_output_token[engine_idx].observe(
-                finished_request.mean_time_per_output_token
-            )
-            if finished_request.max_tokens_param:
-                self.histogram_max_tokens_request[engine_idx].observe(
-                    finished_request.max_tokens_param
+            if iteration_stats.num_watermarked_reqs:
+                counter_watermark["watermarked"][engine_idx].inc(
+                    iteration_stats.num_watermarked_reqs
                 )
+            if iteration_stats.num_watermark_skipped_reqs:
+                counter_watermark["skipped"][engine_idx].inc(
+                    iteration_stats.num_watermark_skipped_reqs
+                )
+            if iteration_stats.num_not_watermarked_reqs:
+                counter_watermark["not_watermarked"][engine_idx].inc(
+                    iteration_stats.num_not_watermarked_reqs
+                )
+        pts = iteration_stats.prompt_token_stats
+        if pts.total:
+            self.counter_prompt_tokens[engine_idx].inc(pts.total)
+            by_source = self.counter_prompt_tokens_by_source
+            if pts.computed:
+                by_source["local_compute"][engine_idx].inc(pts.computed)
+            if pts.local_cache_hit:
+                by_source["local_cache_hit"][engine_idx].inc(pts.local_cache_hit)
+            if pts.external_kv_transfer:
+                by_source["external_kv_transfer"][engine_idx].inc(
+                    pts.external_kv_transfer
+                )
+            if pts.cached_tokens:
+                self.counter_prompt_tokens_cached[engine_idx].inc(pts.cached_tokens)
+        num_gen_tokens = iteration_stats.num_generation_tokens
+        if num_gen_tokens:
+            self.counter_generation_tokens[engine_idx].inc(num_gen_tokens)
+        self.histogram_iteration_tokens[engine_idx].observe(
+            pts.computed + num_gen_tokens
+        )
+
+        if iteration_stats.max_num_generation_tokens_iter:
+            h_max_gen = self.histogram_max_num_generation_tokens_request[engine_idx]
+            for max_gen_tokens in iteration_stats.max_num_generation_tokens_iter:
+                h_max_gen.observe(max_gen_tokens)
+        if iteration_stats.n_params_iter:
+            h_n = self.histogram_n_request[engine_idx]
+            for n_param in iteration_stats.n_params_iter:
+                h_n.observe(n_param)
+        if iteration_stats.time_to_first_tokens_iter:
+            h_ttft = self.histogram_time_to_first_token[engine_idx]
+            for ttft in iteration_stats.time_to_first_tokens_iter:
+                h_ttft.observe(ttft)
+        if iteration_stats.inter_token_latencies_iter:
+            h_itl = self.histogram_inter_token_latency[engine_idx]
+            for itl in iteration_stats.inter_token_latencies_iter:
+                h_itl.observe(itl)
+
+        if iteration_stats.finished_requests:
+            c_success = self.counter_request_success
+            h_e2e = self.histogram_e2e_time_request[engine_idx]
+            h_queue = self.histogram_queue_time_request[engine_idx]
+            h_prefill = self.histogram_prefill_time_request[engine_idx]
+            h_infer = self.histogram_inference_time_request[engine_idx]
+            h_decode = self.histogram_decode_time_request[engine_idx]
+            h_preempt = self.histogram_request_num_preemptions[engine_idx]
+            h_prefill_kv = self.histogram_prefill_kv_computed_request[engine_idx]
+            h_prompt_tok = self.histogram_num_prompt_tokens_request[engine_idx]
+            h_gen_tok = self.histogram_num_generation_tokens_request[engine_idx]
+            h_tpot = self.histogram_request_time_per_output_token[engine_idx]
+            h_max_tok = self.histogram_max_tokens_request[engine_idx]
+            for finished_request in iteration_stats.finished_requests:
+                c_success[finished_request.finish_reason][engine_idx].inc()
+                h_e2e.observe(finished_request.e2e_latency)
+                h_queue.observe(finished_request.queued_time)
+                h_prefill.observe(finished_request.prefill_time)
+                h_infer.observe(finished_request.inference_time)
+                h_decode.observe(finished_request.decode_time)
+                h_preempt.observe(finished_request.num_preemptions)
+                # Calculate prefill KV compute (excludes cached tokens)
+                prefill_kv_computed = finished_request.num_prompt_tokens - max(
+                    finished_request.num_cached_tokens, 0
+                )
+                h_prefill_kv.observe(prefill_kv_computed)
+                h_prompt_tok.observe(finished_request.num_prompt_tokens)
+                h_gen_tok.observe(finished_request.num_generation_tokens)
+                h_tpot.observe(finished_request.mean_time_per_output_token)
+                if finished_request.max_tokens_param:
+                    h_max_tok.observe(finished_request.max_tokens_param)
 
     def record_admission_rejection(self, reason: str) -> None:
         self.admission_rejections[reason].inc()
