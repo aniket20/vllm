@@ -85,3 +85,43 @@ class TestInterProcessPropagation:
 
         assert span["trace_id"] == fake_trace_id
         assert span["parent_span_id"] == fake_parent_id
+
+
+class TestManualTracingHotPath:
+    """Tests for cached tracer, attributes, and smart context fast path."""
+
+    def test_smart_context_returns_none_without_trace_env(self, monkeypatch):
+        from vllm.tracing.otel import _get_smart_context
+
+        for key in ("traceparent", "TRACEPARENT", "tracestate", "TRACESTATE"):
+            monkeypatch.delenv(key, raising=False)
+        assert _get_smart_context() is None
+
+    def test_manual_instrument_records_attributes_and_reuses_tracer(
+        self, monkeypatch, trace_service: FakeTraceService
+    ):
+        import time
+
+        from vllm.tracing import SpanKind, instrument_manual
+        from vllm.tracing.otel import _get_manual_tracer
+
+        monkeypatch.setenv(OTEL_EXPORTER_OTLP_TRACES_INSECURE, "true")
+        init_tracer("test.manual", FAKE_TRACE_SERVER_ADDRESS)
+
+        t1 = _get_manual_tracer()
+        t2 = _get_manual_tracer()
+        assert t1 is t2
+
+        start_ns = time.time_ns()
+        instrument_manual(
+            span_name="llm_request",
+            start_time=start_ns,
+            end_time=start_ns + 1_000_000,
+            attributes={"gen_ai.request.id": "req-123"},
+            kind=SpanKind.SERVER,
+        )
+
+        assert trace_service.wait_for_spans(count=1)
+        span = trace_service.get_all_spans()[0]
+        assert span["name"] == "llm_request"
+        assert span["attributes"]["gen_ai.request.id"] == "req-123"

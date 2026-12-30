@@ -39,6 +39,7 @@ try:
 
     _IS_OTEL_AVAILABLE = True
     otel_import_error_traceback = None
+    _TRACE_CONTEXT_PROPAGATOR = TraceContextTextMapPropagator()
 except ImportError:
     _IS_OTEL_AVAILABLE = False
     otel_import_error_traceback = traceback.format_exc()
@@ -48,6 +49,21 @@ except ImportError:
     inject = None
     Resource = None
     SpanKind = Any
+    _TRACE_CONTEXT_PROPAGATOR = None
+
+_cached_tracer_state: tuple[Any, Tracer] | None = None
+
+
+def _get_manual_tracer() -> Tracer:
+    """Return a cached Tracer for manual spans, refreshing if provider changes."""
+    global _cached_tracer_state
+    provider = trace.get_tracer_provider()
+    state = _cached_tracer_state
+    if state is not None and state[0] is provider:
+        return state[1]
+    tracer = trace.get_tracer(__name__)
+    _cached_tracer_state = (provider, tracer)
+    return tracer
 
 
 def is_otel_available() -> bool:
@@ -122,7 +138,7 @@ def init_otel_worker_tracer(
 def extract_trace_context(headers: Mapping[str, str] | None) -> Context | None:
     """Extracts context from HTTP headers."""
     if _IS_OTEL_AVAILABLE and headers:
-        return TraceContextTextMapPropagator().extract(headers)
+        return _TRACE_CONTEXT_PROPAGATOR.extract(headers)
     return None
 
 
@@ -186,7 +202,7 @@ def manual_instrument_otel(
     if not _IS_OTEL_AVAILABLE:
         return
 
-    tracer = trace.get_tracer(__name__)
+    tracer = _get_manual_tracer()
     # Use provided context, or fall back to smart context detection
     ctx = context if context is not None else _get_smart_context()
 
@@ -197,10 +213,10 @@ def manual_instrument_otel(
     }
     if kind is not None:
         span_kwargs["kind"] = kind
+    if attributes:
+        span_kwargs["attributes"] = attributes
 
     span = tracer.start_span(**span_kwargs)
-    if attributes:
-        span.set_attributes(attributes)
     if end_time is not None:
         span.end(end_time=end_time)
     else:
@@ -225,9 +241,9 @@ def _get_smart_context() -> Context | None:
         carrier["tracestate"] = ts
 
     if not carrier:
-        carrier = dict(os.environ)
+        return None
 
-    return TraceContextTextMapPropagator().extract(carrier)
+    return _TRACE_CONTEXT_PROPAGATOR.extract(carrier)
 
 
 @contextmanager
