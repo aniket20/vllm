@@ -504,12 +504,15 @@ class PromptTokenStats:
 class IterationStats:
     """Stats associated with a single set of EngineCoreOutputs."""
 
-    def __init__(self):
+    def __init__(self, compute_nans_in_logits: bool | None = None):
         self.iteration_timestamp = time.time()
-        # Read once per iteration: update_from_output runs per request per
-        # step, and each envs attribute access re-reads the environment
-        # in processes that never enable the envs cache (the API server).
-        self.compute_nans_in_logits = envs.VLLM_COMPUTE_NANS_IN_LOGITS
+        # Accept a pre-cached flag from callers on the hot path so the API
+        # server does not re-read os.environ on every iteration.
+        self.compute_nans_in_logits = (
+            envs.VLLM_COMPUTE_NANS_IN_LOGITS
+            if compute_nans_in_logits is None
+            else compute_nans_in_logits
+        )
         self.num_generation_tokens = 0
         self.prompt_token_stats = PromptTokenStats()
         self.finished_requests: list[FinishedRequestStats] = []

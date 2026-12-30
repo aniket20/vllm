@@ -924,6 +924,7 @@ class AsyncLLM(EngineClient):
         # P0 multi-modal sender ("shadow") cache; None for text-only models.
         mm_processor_cache = renderer.mm_processor_cache
         chunk_size = envs.VLLM_V1_OUTPUT_PROC_CHUNK_SIZE
+        compute_nans_in_logits = envs.VLLM_COMPUTE_NANS_IN_LOGITS
 
         async def output_handler():
             try:
@@ -933,7 +934,9 @@ class AsyncLLM(EngineClient):
                     num_outputs = len(outputs.outputs)
 
                     iteration_stats = (
-                        IterationStats() if (collect_stats and num_outputs) else None
+                        IterationStats(compute_nans_in_logits=compute_nans_in_logits)
+                        if (collect_stats and num_outputs)
+                        else None
                     )
 
                     # Split outputs into chunks of at most
